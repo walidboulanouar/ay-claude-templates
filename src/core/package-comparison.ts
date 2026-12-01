@@ -1,7 +1,6 @@
 import chalk from 'chalk';
 import Table from 'cli-table3';
-import { SecureAPIClient } from './secure-api-client.js';
-import type { ContentItem } from './api-client.js';
+import type { APIClient, ContentItem } from './api-client.js';
 
 /**
  * Package Comparison System
@@ -25,7 +24,7 @@ export interface ComparisonResult {
  */
 export async function comparePackages(
   packageIds: string[],
-  apiClient: SecureAPIClient
+  apiClient: APIClient
 ): Promise<ComparisonResult> {
   const packages: ContentItem[] = [];
 
@@ -34,12 +33,9 @@ export async function comparePackages(
     try {
       // This would fetch from API
       // For now, placeholder
-      const response = await apiClient.client.get('/functions/v1/search', {
-        params: { q: id, limit: 1 },
-      });
-      
-      if (response.data.items && response.data.items.length > 0) {
-        packages.push(response.data.items[0]);
+      const result = await apiClient.search(id, { limit: 1 });
+      if (result.items && result.items.length > 0) {
+        packages.push(result.items[0]);
       }
     } catch (error) {
       console.warn(chalk.yellow(`Failed to fetch package: ${id}`));

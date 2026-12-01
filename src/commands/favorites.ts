@@ -6,15 +6,11 @@ import {
   removeFavorite,
   getFavorites,
   createCollection,
-  addToCollection,
   getCollections,
-  isFavorite,
 } from '../core/favorites.js';
-import { SecureAPIClient } from '../core/secure-api-client.js';
+import { getAPIClient } from '../core/api-client.js';
+import { CLIError } from '../utils/errors.js';
 
-/**
- * Favorites command - Manage favorite packages and collections
- */
 export async function favoritesCommand(
   action: string,
   packageId: string | undefined,
@@ -26,41 +22,26 @@ export async function favoritesCommand(
     create?: string;
   } = {}
 ) {
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-  const apiClient = new SecureAPIClient(apiUrl, clientId);
-
-  // List favorites
   if (options.list || action === 'list') {
     const favorites = await getFavorites();
-    
+
     if (favorites.length === 0) {
       console.log(chalk.yellow('\nNo favorites yet\n'));
       console.log(chalk.gray('Add favorites: ay-claude favorite add <package-name>'));
       return;
     }
 
-    console.log(chalk.bold(`\n⭐ Favorites (${favorites.length})\n`));
-    
+    console.log(chalk.bold(`\nFavorites (${favorites.length})\n`));
+
     const table = new Table({
       head: [chalk.cyan('Type'), chalk.cyan('Name'), chalk.cyan('Added')],
       colWidths: [12, 30, 20],
     });
 
     for (const fav of favorites) {
-      const typeEmoji = {
-        skill: '📦',
-        agent: '🤖',
-        command: '⚡',
-        hook: '🪝',
-        plugin: '🧩',
-        mcp: '🔌',
-        settings: '⚙️',
-      }[fav.packageType] || '📄';
-
       const date = new Date(fav.addedAt);
       table.push([
-        `${typeEmoji} ${fav.packageType}`,
+        fav.packageType,
         chalk.white(fav.packageName),
         chalk.gray(date.toLocaleDateString()),
       ]);
@@ -71,18 +52,17 @@ export async function favoritesCommand(
     return;
   }
 
-  // List collections
   if (options.collections || action === 'collections') {
     const collections = await getCollections();
-    
+
     if (collections.length === 0) {
       console.log(chalk.yellow('\nNo collections yet\n'));
       console.log(chalk.gray('Create collection: ay-claude favorite create <name>'));
       return;
     }
 
-    console.log(chalk.bold(`\n📚 Collections (${collections.length})\n`));
-    
+    console.log(chalk.bold(`\nCollections (${collections.length})\n`));
+
     for (const collection of collections) {
       console.log(chalk.cyan(`  ${collection.name}`));
       if (collection.description) {
@@ -91,105 +71,74 @@ export async function favoritesCommand(
       console.log(chalk.gray(`    Packages: ${collection.packages.length}`));
       console.log();
     }
-    
     return;
   }
 
-  // Add favorite
   if (options.add || action === 'add') {
     if (!packageId) {
-      console.error(chalk.red('Please specify a package ID'));
-      console.log(chalk.gray('Example: ay-claude favorite add playwright-automation-skill'));
-      process.exit(1);
+      throw new CLIError(
+        'Please specify a package to add.',
+        'ERR_USAGE',
+        1,
+        'Example: ay-claude favorite add playwright-automation-skill',
+      );
     }
 
-    try {
-      // Search for package
-      const searchResponse = await apiClient.client.get('/functions/v1/search', {
-        params: { q: packageId, limit: 1 },
-      });
+    const apiClient = getAPIClient();
+    const searchResult = await apiClient.search(packageId, { limit: 1 });
 
-      if (!searchResponse.data.items || searchResponse.data.items.length === 0) {
-        console.error(chalk.red(`Package not found: ${packageId}`));
-        process.exit(1);
-      }
-
-      const pkg = searchResponse.data.items[0];
-      
-      const { notes } = await inquirer.prompt([
-        {
-          type: 'input',
-          name: 'notes',
-          message: 'Add notes (optional):',
-        },
-      ]);
-
-      await addFavorite(pkg.id, pkg.name, pkg.type, notes);
-      console.log(chalk.green(`\n✓ Added ${pkg.name} to favorites\n`));
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('already')) {
-        console.log(chalk.yellow(`\n${packageId} is already in favorites\n`));
-      } else {
-        console.error(chalk.red(`Failed to add favorite: ${error instanceof Error ? error.message : String(error)}`));
-        process.exit(1);
-      }
+    if (!searchResult.items || searchResult.items.length === 0) {
+      throw new CLIError(
+        `Package not found: ${packageId}`,
+        'ERR_NOT_FOUND',
+        1,
+        'Search for available packages: ay-claude search <query>',
+      );
     }
+
+    const pkg = searchResult.items[0];
+
+    const { notes } = await inquirer.prompt([{
+      type: 'input',
+      name: 'notes',
+      message: 'Add notes (optional):',
+    }]);
+
+    await addFavorite(pkg.id, pkg.name, pkg.type, notes);
+    console.log(chalk.green(`\nAdded ${pkg.name} to favorites\n`));
     return;
   }
 
-  // Remove favorite
   if (options.remove || action === 'remove') {
     if (!packageId) {
-      console.error(chalk.red('Please specify a package ID'));
-      process.exit(1);
+      throw new CLIError('Please specify a package ID to remove.', 'ERR_USAGE');
     }
 
-    try {
-      await removeFavorite(packageId);
-      console.log(chalk.green(`\n✓ Removed ${packageId} from favorites\n`));
-    } catch (error) {
-      console.error(chalk.red(`Failed to remove favorite: ${error instanceof Error ? error.message : String(error)}`));
-      process.exit(1);
-    }
+    await removeFavorite(packageId);
+    console.log(chalk.green(`\nRemoved ${packageId} from favorites\n`));
     return;
   }
 
-  // Create collection
   if (options.create || action === 'create') {
     const name = options.create || packageId;
-    
+
     if (!name) {
-      console.error(chalk.red('Please specify a collection name'));
-      process.exit(1);
+      throw new CLIError('Please specify a collection name.', 'ERR_USAGE');
     }
 
     const { description, tags } = await inquirer.prompt([
-      {
-        type: 'input',
-        name: 'description',
-        message: 'Description (optional):',
-      },
-      {
-        type: 'input',
-        name: 'tags',
-        message: 'Tags (comma-separated, optional):',
-      },
+      { type: 'input', name: 'description', message: 'Description (optional):' },
+      { type: 'input', name: 'tags', message: 'Tags (comma-separated, optional):' },
     ]);
 
     const tagArray = tags ? tags.split(',').map((t: string) => t.trim()) : undefined;
 
-    try {
-      const collection = await createCollection(name, description, tagArray);
-      console.log(chalk.green(`\n✓ Created collection: ${collection.name}\n`));
-    } catch (error) {
-      console.error(chalk.red(`Failed to create collection: ${error instanceof Error ? error.message : String(error)}`));
-      process.exit(1);
-    }
+    const collection = await createCollection(name, description, tagArray);
+    console.log(chalk.green(`\nCreated collection: ${collection.name}\n`));
     return;
   }
 
-  // Default: show help
-  console.log(chalk.bold('\n⭐ Favorites & Collections\n'));
+  console.log(chalk.bold('\nFavorites & Collections\n'));
   console.log('  list              List all favorites');
   console.log('  collections       List all collections');
   console.log('  add <package>     Add package to favorites');

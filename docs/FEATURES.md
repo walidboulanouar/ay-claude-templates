@@ -492,8 +492,8 @@ claude-skills search "author-name" --format json | \
 
 ```bash
 # API Configuration
-export SUPABASE_URL="https://your-project.supabase.co"
-export SUPABASE_ANON_KEY="your-anon-key"
+# The CLI talks only to https://www.ayclaude.com. Override for a test server:
+export AY_CLAUDE_API_URL="https://www.ayclaude.com"
 export CLAUDE_SKILLS_CLIENT_ID="claude-skills-cli"
 
 # Debug Mode

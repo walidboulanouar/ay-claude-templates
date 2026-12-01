@@ -1,14 +1,26 @@
-import axios from 'axios';
+import axios, { type AxiosResponse } from 'axios';
 import chalk from 'chalk';
-import { createHash } from 'crypto';
-import keytar from 'keytar';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'crypto';
+import { existsSync } from 'fs';
+import { readFile, writeFile } from 'fs/promises';
 import open from 'open';
 import ora from 'ora';
-import { hostname, userInfo } from 'os';
+import { homedir, hostname, userInfo } from 'os';
+import { join } from 'path';
 import { platform } from 'process';
+import { ensureDir } from '../utils/paths.js';
+import { getApiUrl } from './config.js';
 
 const SERVICE_NAME = 'ay-claude-cli';
 const ACCOUNT_NAME = 'ay-claude-token';
+const CLIENT_ID = 'ay-claude-cli';
+const AY_CLAUDE_DIR = join(homedir(), '.ay-claude');
+const SALT_FILE = join(AY_CLAUDE_DIR, 'device-salt');
+const ENCRYPTED_TOKEN_FILE = join(AY_CLAUDE_DIR, 'token.enc');
+
+/** A token with less than this left is renewed before use. */
+export const REFRESH_BUFFER_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface CLIToken {
   accessToken: string;
@@ -19,206 +31,332 @@ export interface CLIToken {
   deviceId: string;
 }
 
-export interface AuthConfig {
-  apiUrl: string;
-  clientId: string;
-  deviceCodeEndpoint: string;
-  tokenEndpoint: string;
+// --- Encrypted file fallback for when keytar is unavailable ---
+
+function deriveKey(): Buffer {
+  const material = `${hostname()}-${userInfo().username}-${platform}-ay-claude`;
+  return createHash('sha256').update(material).digest();
+}
+
+async function encryptAndStore(data: string): Promise<void> {
+  await ensureDir(AY_CLAUDE_DIR);
+  const key = deriveKey();
+  const iv = randomBytes(16);
+  const cipher = createCipheriv('aes-256-cbc', key, iv);
+  const encrypted = Buffer.concat([cipher.update(data, 'utf-8'), cipher.final()]);
+  const payload = Buffer.concat([iv, encrypted]);
+  // Only the owner may read the token file.
+  await writeFile(ENCRYPTED_TOKEN_FILE, payload.toString('base64'), { mode: 0o600 });
+}
+
+async function decryptAndRead(): Promise<string | null> {
+  if (!existsSync(ENCRYPTED_TOKEN_FILE)) return null;
+  try {
+    const raw = await readFile(ENCRYPTED_TOKEN_FILE, 'utf-8');
+    const payload = Buffer.from(raw, 'base64');
+    const iv = payload.subarray(0, 16);
+    const encrypted = payload.subarray(16);
+    const key = deriveKey();
+    const decipher = createDecipheriv('aes-256-cbc', key, iv);
+    return decipher.update(encrypted, undefined, 'utf-8') + decipher.final('utf-8');
+  } catch {
+    return null;
+  }
+}
+
+// --- Answers from the API ---
+
+/** The RFC 8628 / RFC 6749 error name in an API answer, for example "authorization_pending". */
+function oauthErrorOf(error: unknown): string | undefined {
+  if (!axios.isAxiosError(error)) return undefined;
+  const name = (error.response?.data as { error?: unknown } | undefined)?.error;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** True when the server said the token can never work again (as opposed to being unreachable). */
+function isPermanentAuthFailure(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  const name = oauthErrorOf(error);
+  if (name === 'invalid_grant' || name === 'access_denied' || name === 'invalid_request' || name === 'unsupported_grant_type') return true;
+  return error.response?.status === 401;
+}
+
+/** Next wait between polls: RFC 8628 says add 5 seconds after slow_down. */
+export function nextPollInterval(currentSeconds: number): number {
+  return currentSeconds + 5;
+}
+
+/** Show a user code as ABCD-EFGH. */
+export function formatUserCode(code: string): string {
+  return code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+}
+
+function toToken(data: Record<string, unknown>, deviceId: string, userId = ''): CLIToken {
+  const expiresIn = Number(data.expires_in);
+  const scope = typeof data.scope === 'string' && data.scope ? data.scope : 'publish';
+  return {
+    accessToken: String(data.access_token),
+    refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : undefined,
+    expiresAt: new Date(Date.now() + (Number.isFinite(expiresIn) ? expiresIn : 900) * 1000),
+    scopes: scope.split(' ').filter(Boolean),
+    userId,
+    deviceId,
+  };
+}
+
+/** Only http(s) pages are opened in the browser, whatever the server sent. */
+function isBrowsable(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/** One refresh at a time per process: a second use of the same refresh token would look like theft. */
+let refreshing: Promise<CLIToken | null> | null = null;
+
+async function renew(token: CLIToken): Promise<CLIToken | null> {
+  if (!token.refreshToken) return null;
+  const apiUrl = await getApiUrl();
+  const response = await axios.post(
+    `${apiUrl}/api/auth/token`,
+    { grant_type: 'refresh_token', refresh_token: token.refreshToken, client_id: CLIENT_ID },
+    { timeout: REQUEST_TIMEOUT_MS },
+  );
+  const fresh = toToken(response.data, token.deviceId, token.userId);
+  await SecureTokenStorage.storeToken(fresh);
+  return fresh;
 }
 
 /**
- * Secure token storage using system keychain
+ * Renew a stored token. Returns the new token; null when the server refused the
+ * refresh token (the stored token is deleted, the person must sign in again);
+ * and the old token when the server could not be reached, so being offline does
+ * not sign anyone out.
+ */
+async function renewStored(token: CLIToken): Promise<CLIToken | null> {
+  if (!refreshing) {
+    refreshing = renew(token).finally(() => {
+      refreshing = null;
+    });
+  }
+  try {
+    return await refreshing;
+  } catch (error) {
+    if (isPermanentAuthFailure(error)) {
+      await SecureTokenStorage.deleteToken();
+      return null;
+    }
+    return token;
+  }
+}
+
+/**
+ * Secure token storage -- keytar with encrypted-file fallback
  */
 export class SecureTokenStorage {
-  /**
-   * Store token securely in system keychain
-   */
-  static async storeToken(token: CLIToken): Promise<void> {
-    try {
-      const tokenData = JSON.stringify({
-        accessToken: token.accessToken,
-        refreshToken: token.refreshToken,
-        expiresAt: token.expiresAt.toISOString(),
-        scopes: token.scopes,
-        userId: token.userId,
-        deviceId: token.deviceId,
-      });
+  private static useKeytar = true;
 
-      await keytar.setPassword(SERVICE_NAME, ACCOUNT_NAME, tokenData);
-    } catch (error) {
-      throw new Error(`Failed to store token: ${error instanceof Error ? error.message : String(error)}`);
+  static async storeToken(token: CLIToken): Promise<void> {
+    const tokenData = JSON.stringify({
+      accessToken: token.accessToken,
+      refreshToken: token.refreshToken,
+      expiresAt: token.expiresAt.toISOString(),
+      scopes: token.scopes,
+      userId: token.userId,
+      deviceId: token.deviceId,
+    });
+
+    if (this.useKeytar) {
+      try {
+        await (await import('keytar')).default.setPassword(SERVICE_NAME, ACCOUNT_NAME, tokenData);
+        return;
+      } catch {
+        this.useKeytar = false;
+      }
     }
+    await encryptAndStore(tokenData);
   }
 
-  /**
-   * Retrieve token from system keychain
-   */
-  static async getToken(): Promise<CLIToken | null> {
-    try {
-      const tokenData = await keytar.getPassword(SERVICE_NAME, ACCOUNT_NAME);
-      if (!tokenData) return null;
+  /** What is stored, without contacting the server. */
+  static async readStored(): Promise<CLIToken | null> {
+    let raw: string | null = null;
 
-      const parsed = JSON.parse(tokenData);
-      return {
-        ...parsed,
-        expiresAt: new Date(parsed.expiresAt),
-      };
-    } catch (error) {
+    if (this.useKeytar) {
+      try {
+        raw = await (await import('keytar')).default.getPassword(SERVICE_NAME, ACCOUNT_NAME);
+      } catch {
+        this.useKeytar = false;
+      }
+    }
+
+    if (!raw) {
+      raw = await decryptAndRead();
+    }
+
+    if (!raw) return null;
+
+    try {
+      const parsed = JSON.parse(raw);
+      return { ...parsed, expiresAt: new Date(parsed.expiresAt) };
+    } catch {
       return null;
     }
   }
 
   /**
-   * Delete stored token
+   * The stored token, renewed first when it has under 5 minutes left (access
+   * tokens last 15 minutes). Null when nobody is signed in or the server
+   * revoked the sign-in.
    */
-  static async deleteToken(): Promise<void> {
-    try {
-      await keytar.deletePassword(SERVICE_NAME, ACCOUNT_NAME);
-    } catch (error) {
-      // Ignore errors if token doesn't exist
-    }
+  static async getToken(): Promise<CLIToken | null> {
+    const stored = await this.readStored();
+    if (!stored) return null;
+    if (stored.expiresAt.getTime() > Date.now() + REFRESH_BUFFER_MS) return stored;
+    if (!stored.refreshToken) return stored;
+    return renewStored(stored);
   }
 
-  /**
-   * Check if token is valid and not expired
-   */
+  static async deleteToken(): Promise<void> {
+    try { await (await import('keytar')).default.deletePassword(SERVICE_NAME, ACCOUNT_NAME); } catch { /* ignore */ }
+    try {
+      const { unlink } = await import('fs/promises');
+      if (existsSync(ENCRYPTED_TOKEN_FILE)) await unlink(ENCRYPTED_TOKEN_FILE);
+    } catch { /* ignore */ }
+  }
+
   static async isTokenValid(): Promise<boolean> {
     const token = await this.getToken();
     if (!token) return false;
-    
-    // Check if token is expired (with 5 minute buffer)
-    const buffer = 5 * 60 * 1000; // 5 minutes
-    return token.expiresAt.getTime() > Date.now() + buffer;
+    return token.expiresAt.getTime() > Date.now() + REFRESH_BUFFER_MS;
   }
 }
 
+// --- Device ID with random salt ---
+
+async function getOrCreateDeviceSalt(): Promise<string> {
+  await ensureDir(AY_CLAUDE_DIR);
+  if (existsSync(SALT_FILE)) {
+    return (await readFile(SALT_FILE, 'utf-8')).trim();
+  }
+  const salt = randomBytes(16).toString('hex');
+  await writeFile(SALT_FILE, salt, { mode: 0o600 });
+  return salt;
+}
+
+async function getDeviceId(): Promise<string> {
+  const salt = await getOrCreateDeviceSalt();
+  let machineId: string;
+  if (platform === 'win32') {
+    const userProfile = process.env.USERPROFILE || process.env.HOME || '';
+    machineId = `${hostname()}-${userInfo().username}-${userProfile}-${salt}`;
+  } else {
+    const uid = userInfo().uid || '';
+    machineId = `${hostname()}-${userInfo().username}-${uid}-${salt}`;
+  }
+  return createHash('sha256').update(machineId).digest('hex').substring(0, 16);
+}
+
+export type SessionCheck =
+  | { status: 'ok'; login: string | null; email: string | null; roles: string[] }
+  | { status: 'revoked' }
+  | { status: 'offline' };
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
 /**
- * OAuth Device Flow for CLI authentication
- * More secure than browser redirect for CLI tools
+ * OAuth Device Flow for CLI authentication (RFC 8628).
+ * All auth requests go through www.ayclaude.com/api/auth/*.
  */
 export class CLIAuthentication {
-  private config: AuthConfig;
-  private deviceId: string;
+  private apiUrl!: string;
+  private deviceId!: string;
+  private ready: Promise<void>;
 
-  constructor(config: AuthConfig) {
-    this.config = config;
-    this.deviceId = this.getOrCreateDeviceId();
+  constructor() {
+    this.ready = this.init();
   }
 
-  /**
-   * Get or create unique device ID
-   * Cross-platform device identification
-   */
-  private getOrCreateDeviceId(): string {
-    // Generate based on machine identifiers (cross-platform)
-    // Use platform-specific identifiers
-    let machineId: string;
-    if (platform === 'win32') {
-      // Windows: Use hostname + username + user profile path
-      const userProfile = process.env.USERPROFILE || process.env.HOME || '';
-      machineId = `${hostname()}-${userInfo().username}-${userProfile}`;
-    } else {
-      // Unix-like: Use hostname + username + uid
-      const uid = userInfo().uid || '';
-      machineId = `${hostname()}-${userInfo().username}-${uid}`;
-    }
-    
-    return createHash('sha256').update(machineId).digest('hex').substring(0, 16);
+  private async init(): Promise<void> {
+    this.apiUrl = await getApiUrl();
+    this.deviceId = await getDeviceId();
   }
 
-  /**
-   * Initiate OAuth device flow
-   */
+  private async ensureReady(): Promise<void> {
+    await this.ready;
+  }
+
   async login(): Promise<CLIToken> {
+    await this.ensureReady();
     const spinner = ora('Initiating authentication...').start();
 
     try {
-      // Step 1: Request device code
       spinner.text = 'Requesting device code...';
-      const deviceCodeResponse = await axios.post(`${this.config.apiUrl}${this.config.deviceCodeEndpoint}`, {
-        client_id: this.config.clientId,
-        scope: 'read:content read:download',
-        device_id: this.deviceId,
-      });
+      const deviceCodeResponse = await axios.post(
+        `${this.apiUrl}/api/auth/device-code`,
+        { client_id: CLIENT_ID, scope: 'publish', device_id: this.deviceId },
+        { timeout: REQUEST_TIMEOUT_MS },
+      );
 
-      const { device_code, user_code, verification_uri, expires_in, interval } = deviceCodeResponse.data;
-
+      const { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval } = deviceCodeResponse.data;
       spinner.succeed();
-      
-      // Step 2: Display user code and open browser
-      console.log(chalk.blue('\n🔐 Authentication Required\n'));
+
+      console.log(chalk.blue('\nAuthentication Required\n'));
       console.log(chalk.white('Please visit:'), chalk.cyan(verification_uri));
-      console.log(chalk.white('Enter code:'), chalk.bold.yellow(user_code));
+      console.log(chalk.white('Enter code:'), chalk.bold.yellow(formatUserCode(String(user_code))));
+      console.log(chalk.gray('Approve only if this code matches the one on the page.'));
       console.log();
 
-      // Open browser automatically
-      try {
-        await open(verification_uri);
-      } catch (error) {
-        // Browser open failed, user can manually visit
+      const page = verification_uri_complete ?? verification_uri;
+      if (isBrowsable(page)) {
+        try { await open(page); } catch { /* manual visit */ }
       }
 
-      // Step 3: Poll for token
       const pollingSpinner = ora('Waiting for authorization...').start();
+      const timeout = Number(expires_in) * 1000;
       const startTime = Date.now();
-      const timeout = expires_in * 1000; // Convert to milliseconds
+      let intervalSeconds = Number.isFinite(Number(interval)) && Number(interval) >= 0 ? Number(interval) : 5;
 
       while (Date.now() - startTime < timeout) {
-        await new Promise(resolve => setTimeout(resolve, interval * 1000));
+        await sleep(intervalSeconds * 1000);
 
+        let tokenResponse: AxiosResponse;
         try {
-          const tokenResponse = await axios.post(`${this.config.apiUrl}${this.config.tokenEndpoint}`, {
-            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-            device_code,
-            client_id: this.config.clientId,
-          });
-
-          const { access_token, refresh_token, expires_in: tokenExpiresIn, scope } = tokenResponse.data;
-
-          // Calculate expiration time
-          const expiresAt = new Date(Date.now() + tokenExpiresIn * 1000);
-
-          const token: CLIToken = {
-            accessToken: access_token,
-            refreshToken: refresh_token,
-            expiresAt,
-            scopes: scope.split(' '),
-            userId: '', // Will be fetched from token
-            deviceId: this.deviceId,
-          };
-
-          // Fetch user info
-          const userInfo = await this.fetchUserInfo(access_token);
-          token.userId = userInfo.id;
-
-          // Store token securely
-          await SecureTokenStorage.storeToken(token);
-
-          pollingSpinner.succeed(chalk.green('Authentication successful!'));
-          return token;
-        } catch (error: any) {
-          if (axios.isAxiosError(error)) {
-            const errorCode = error.response?.data?.error;
-            
-            if (errorCode === 'authorization_pending') {
-              // Still waiting, continue polling
-              continue;
-            } else if (errorCode === 'slow_down') {
-              // Increase polling interval
-              await new Promise(resolve => setTimeout(resolve, interval * 2000));
-              continue;
-            } else if (errorCode === 'expired_token') {
-              pollingSpinner.fail('Authorization expired. Please try again.');
-              throw new Error('Authorization expired');
-            } else if (errorCode === 'access_denied') {
-              pollingSpinner.fail('Authorization denied.');
-              throw new Error('Authorization denied');
-            }
+          tokenResponse = await axios.post(
+            `${this.apiUrl}/api/auth/token`,
+            { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code, client_id: CLIENT_ID },
+            { timeout: REQUEST_TIMEOUT_MS },
+          );
+        } catch (error: unknown) {
+          const code = oauthErrorOf(error);
+          if (code === 'authorization_pending') continue;
+          if (code === 'slow_down' || (axios.isAxiosError(error) && error.response?.status === 429)) {
+            intervalSeconds = nextPollInterval(intervalSeconds);
+            continue;
           }
-          
-          // Other errors, continue polling
-          continue;
+          if (code === 'expired_token') {
+            pollingSpinner.fail('Authorization expired. Please try again.');
+            throw new Error('Authorization expired');
+          }
+          if (code === 'access_denied') {
+            pollingSpinner.fail('Authorization denied.');
+            throw new Error('Authorization denied');
+          }
+          if (code) {
+            pollingSpinner.fail('Authorization failed. Please try again.');
+            throw new Error(`Authorization failed (${code})`);
+          }
+          continue; // network trouble or a 5xx: try again on the next tick
         }
+
+        const token = toToken(tokenResponse.data, this.deviceId);
+        token.userId = await this.fetchUserId(token.accessToken);
+        await SecureTokenStorage.storeToken(token);
+        pollingSpinner.succeed(chalk.green('Authentication successful!'));
+        return token;
       }
 
       pollingSpinner.fail('Authorization timeout. Please try again.');
@@ -229,84 +367,86 @@ export class CLIAuthentication {
     }
   }
 
-  /**
-   * Fetch user info from token
-   */
-  private async fetchUserInfo(accessToken: string): Promise<{ id: string; email: string }> {
-    const response = await axios.get(`${this.config.apiUrl}/api/v1/user/me`, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-    return response.data;
-  }
-
-  /**
-   * Refresh access token
-   */
-  async refreshToken(refreshToken: string): Promise<CLIToken> {
+  private async fetchUserId(accessToken: string): Promise<string> {
     try {
-      const response = await axios.post(`${this.config.apiUrl}${this.config.tokenEndpoint}`, {
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-        client_id: this.config.clientId,
+      const response = await axios.get(`${this.apiUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeout: REQUEST_TIMEOUT_MS,
       });
-
-      const { access_token, refresh_token: newRefreshToken, expires_in, scope } = response.data;
-      const expiresAt = new Date(Date.now() + expires_in * 1000);
-
-      const token: CLIToken = {
-        accessToken: access_token,
-        refreshToken: newRefreshToken,
-        expiresAt,
-        scopes: scope.split(' '),
-        userId: '', // Will be updated
-        deviceId: this.deviceId,
-      };
-
-      // Fetch user info
-      const userInfo = await this.fetchUserInfo(access_token);
-      token.userId = userInfo.id;
-
-      await SecureTokenStorage.storeToken(token);
-      return token;
-    } catch (error) {
-      throw new Error(`Token refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      return String(response.data?.user?.id ?? '');
+    } catch {
+      return ''; // the user id is only for display
     }
   }
 
-  /**
-   * Logout (delete stored token)
-   */
-  async logout(): Promise<void> {
-    await SecureTokenStorage.deleteToken();
-    console.log(chalk.green('✓ Logged out successfully'));
+  /** Ask the server who the token belongs to. Never throws. */
+  async checkSession(accessToken: string): Promise<SessionCheck> {
+    await this.ensureReady();
+    try {
+      const response = await axios.get(`${this.apiUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeout: REQUEST_TIMEOUT_MS,
+      });
+      const user = response.data?.user ?? {};
+      return {
+        status: 'ok',
+        login: typeof user.github_login === 'string' ? user.github_login : null,
+        email: typeof user.email === 'string' ? user.email : null,
+        roles: Array.isArray(response.data?.roles) ? response.data.roles.map(String) : [],
+      };
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 401) return { status: 'revoked' };
+      return { status: 'offline' };
+    }
+  }
+
+  async refreshToken(refreshTokenStr: string): Promise<CLIToken> {
+    await this.ensureReady();
+    const response = await axios.post(
+      `${this.apiUrl}/api/auth/token`,
+      { grant_type: 'refresh_token', refresh_token: refreshTokenStr, client_id: CLIENT_ID },
+      { timeout: REQUEST_TIMEOUT_MS },
+    );
+    const token = toToken(response.data, this.deviceId);
+    token.userId = await this.fetchUserId(token.accessToken);
+    await SecureTokenStorage.storeToken(token);
+    return token;
   }
 
   /**
-   * Get current authenticated token
+   * Sign out: tell the server to revoke the session, then forget the token on
+   * this computer. Returns false when the server could not be reached (the local
+   * token is deleted either way).
    */
+  async logout(): Promise<boolean> {
+    await this.ensureReady();
+    const token = await SecureTokenStorage.readStored();
+    let revoked = true;
+    if (token?.refreshToken) {
+      try {
+        await axios.post(
+          `${this.apiUrl}/api/auth/logout`,
+          { refresh_token: token.refreshToken },
+          { timeout: REQUEST_TIMEOUT_MS },
+        );
+      } catch {
+        revoked = false;
+      }
+    }
+    await SecureTokenStorage.deleteToken();
+    if (revoked) {
+      console.log(chalk.green('Logged out successfully'));
+    } else {
+      console.log(chalk.green('Logged out on this computer.'));
+      console.log(chalk.yellow('The server could not be reached, so the session stays valid there until it expires. Run "ay-claude logout" again later, or sign out of all devices on the website.'));
+    }
+    return revoked;
+  }
+
+  /** A token that is good for at least a few minutes, renewed if needed, or null. */
   async getAuthenticatedToken(): Promise<CLIToken | null> {
     const token = await SecureTokenStorage.getToken();
     if (!token) return null;
-
-    // Check if token needs refresh
-    if (!await SecureTokenStorage.isTokenValid()) {
-      if (token.refreshToken) {
-        try {
-          return await this.refreshToken(token.refreshToken);
-        } catch (error) {
-          // Refresh failed, user needs to login again
-          await SecureTokenStorage.deleteToken();
-          return null;
-        }
-      } else {
-        // No refresh token, user needs to login again
-        await SecureTokenStorage.deleteToken();
-        return null;
-      }
-    }
-
-    return token;
+    return token.expiresAt.getTime() > Date.now() ? token : null;
   }
 }

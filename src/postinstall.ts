@@ -5,10 +5,11 @@
  */
 
 import { platform } from 'process';
-import { existsSync, writeFileSync, readFileSync, chmodSync } from 'fs';
+import { existsSync, writeFileSync, readFileSync, chmodSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
+import { homedir } from 'os';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,7 +22,6 @@ function getNpmGlobalBin(): string {
     const prefix = execSync('npm config get prefix', { encoding: 'utf-8' }).trim();
     return join(prefix, platform === 'win32' ? '' : 'bin');
   } catch (error) {
-    const { homedir } = require('os');
     const home = homedir();
     if (platform === 'win32') {
       return join(home, 'AppData', 'Roaming', 'npm');
@@ -44,7 +44,7 @@ function isInPath(binDir: string): boolean {
  */
 function addToPath(binDir: string): void {
   const shell = process.env.SHELL || '';
-  const home = require('os').homedir();
+  const home = homedir();
 
   if (platform === 'win32') {
     // Windows: Add to user PATH via registry or PowerShell
@@ -121,10 +121,8 @@ function main() {
   }
 
   // Create Claude Code directories
-  const { homedir } = require('os');
   const claudeDir = join(homedir(), '.claude');
   if (!existsSync(claudeDir)) {
-    const { mkdirSync } = require('fs');
     mkdirSync(claudeDir, { recursive: true });
     console.log('✅ Created ~/.claude directory');
   }

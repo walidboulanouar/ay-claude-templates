@@ -1,48 +1,48 @@
-import { Command } from 'commander';
 import chalk from 'chalk';
-import { SecureAPIClient } from '../core/secure-api-client.js';
-import { SecureTokenStorage } from '../core/auth.js';
-import { getClaudePaths } from '../utils/paths.js';
+import { CLIAuthentication, SecureTokenStorage } from '../core/auth.js';
 
 export async function loginCommand() {
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-
-  const client = new SecureAPIClient(apiUrl, clientId);
-
-  try {
-    await client.authentication.login();
-    console.log(chalk.green('\n✓ Successfully authenticated!'));
-    console.log(chalk.gray('You can now use all CLI commands.\n'));
-  } catch (error) {
-    console.error(chalk.red(`\n✗ Authentication failed: ${error instanceof Error ? error.message : String(error)}\n`));
-    process.exit(1);
-  }
+  const auth = new CLIAuthentication();
+  await auth.login();
+  console.log(chalk.green('\nSuccessfully authenticated!'));
+  console.log(chalk.gray('You can now use all CLI commands.\n'));
 }
 
 export async function logoutCommand() {
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-
-  const client = new SecureAPIClient(apiUrl, clientId);
-  await client.authentication.logout();
+  const auth = new CLIAuthentication();
+  await auth.logout();
 }
 
 export async function whoamiCommand() {
+  // getToken renews an access token that is about to expire, so this shows a usable sign-in.
   const token = await SecureTokenStorage.getToken();
-  
+
   if (!token) {
     console.log(chalk.yellow('Not authenticated. Run "ay-claude login" first.'));
     return;
   }
 
   const isValid = await SecureTokenStorage.isTokenValid();
-  
-  console.log(chalk.blue('\n🔐 Authentication Status\n'));
+  const session = await new CLIAuthentication().checkSession(token.accessToken);
+
+  console.log(chalk.blue('\nAuthentication Status\n'));
+  if (session.status === 'ok' && session.login) {
+    console.log(chalk.white('GitHub:'), chalk.cyan(`@${session.login}`));
+  }
+  if (session.status === 'ok' && session.email) {
+    console.log(chalk.white('Email:'), chalk.cyan(session.email));
+  }
   console.log(chalk.white('User ID:'), chalk.cyan(token.userId));
   console.log(chalk.white('Device ID:'), chalk.cyan(token.deviceId));
-  console.log(chalk.white('Status:'), isValid ? chalk.green('Valid') : chalk.red('Expired'));
+  if (session.status === 'revoked') {
+    console.log(chalk.white('Status:'), chalk.red('Signed out on the server. Run "ay-claude login" again.'));
+  } else {
+    console.log(chalk.white('Status:'), isValid ? chalk.green('Valid') : chalk.red('Expired'));
+  }
   console.log(chalk.white('Expires:'), chalk.gray(token.expiresAt.toLocaleString()));
   console.log(chalk.white('Scopes:'), chalk.gray(token.scopes.join(', ')));
+  if (session.status === 'offline') {
+    console.log(chalk.gray('\nCould not reach the server to check the session.'));
+  }
   console.log();
 }

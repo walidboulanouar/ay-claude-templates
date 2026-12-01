@@ -2,10 +2,9 @@
 
 # Dependencies
 node_modules/
-package-lock.json
 
-# Build output (keep dist/ for npm, but ignore in git if you want)
-# dist/
+# Build output (never committed)
+dist/
 
 # IDE
 .vscode/

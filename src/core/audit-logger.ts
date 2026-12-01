@@ -1,5 +1,5 @@
-import { writeFile, readFile } from 'fs/promises';
-import { join } from 'path';
+import { writeFile, readFile, mkdir } from 'fs/promises';
+import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import chalk from 'chalk';
 
@@ -35,8 +35,8 @@ export class AuditLogger {
         timestamp: new Date().toISOString(),
       }) + '\n';
 
-      // Append to log file
-      await writeFile(this.logFile, logLine, { flag: 'a' });
+      await mkdir(dirname(this.logFile), { recursive: true, mode: 0o700 });
+      await writeFile(this.logFile, logLine, { flag: 'a', mode: 0o600 });
     } catch (error) {
       // Don't throw - logging failures shouldn't break the CLI
       console.error(chalk.yellow('Warning: Failed to write audit log'));

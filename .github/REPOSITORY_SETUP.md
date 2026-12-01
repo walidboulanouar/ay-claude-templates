@@ -35,7 +35,7 @@ marketplace
 
 If you have a website for the platform:
 ```
-https://ay-claude.com
+https://www.ayclaude.com
 ```
 
 ## How to Update Repository Settings
