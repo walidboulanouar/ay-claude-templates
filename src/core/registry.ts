@@ -14,6 +14,11 @@ export interface InstalledPackage {
   installedAt: string;
   path: string;
   scope: 'global' | 'local';
+  /**
+   * Every folder the skill was written to (the real copy plus links), present
+   * for installs made with agent targets. Uninstall removes all of them.
+   */
+  targets?: Array<{ path: string; agents: string[]; method: 'primary' | 'symlink' | 'copy' }>;
 }
 
 export interface Registry {

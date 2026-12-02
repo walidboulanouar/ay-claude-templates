@@ -1,7 +1,6 @@
-import { Command } from 'commander';
 import chalk from 'chalk';
-import ora from 'ora';
 import { getInstalledPackages } from '../core/registry.js';
+import { CLIError } from '../utils/errors.js';
 import { detectScope } from '../utils/paths.js';
 import { installCommand } from './install.js';
 
@@ -16,7 +15,6 @@ export async function updateCommand(
   const scope = options.local ? 'local' : options.global ? 'global' : detectScope();
 
   if (options.all) {
-    // Update all packages
     const installed = await getInstalledPackages(scope);
     if (installed.length === 0) {
       console.log(chalk.gray('No packages installed'));
@@ -25,17 +23,18 @@ export async function updateCommand(
 
     console.log(chalk.blue(`Updating ${installed.length} packages...`));
     for (const pkg of installed) {
-      await installCommand([pkg.name], { ...options, type: pkg.type });
+      await installCommand([pkg.name], { ...options, type: pkg.type, noAgentPrompt: true });
     }
   } else if (packages.length > 0) {
-    // Update specific packages
     for (const pkgName of packages) {
-      await installCommand([pkgName], options);
+      await installCommand([pkgName], { ...options, noAgentPrompt: true });
     }
   } else {
-    console.error(chalk.red('Please specify packages to update or use --all'));
-    console.log(chalk.gray('Example: ay-claude update package-name'));
-    console.log(chalk.gray('         ay-claude update --all'));
-    process.exit(1);
+    throw new CLIError(
+      'Please specify packages to update or use --all.',
+      'ERR_USAGE',
+      1,
+      'Example: ay-claude update package-name\n         ay-claude update --all',
+    );
   }
 }

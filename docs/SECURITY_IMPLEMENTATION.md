@@ -12,8 +12,7 @@
 **Files:**
 - `cli/src/core/auth.ts` - Authentication logic
 - `cli/src/commands/auth.ts` - Login/logout commands
-- `supabase/functions/cli-auth/index.ts` - Auth API endpoint
-- `supabase/migrations/20251103000001_cli_authentication.sql` - Database schema
+- `services/market-api/src/routes/` - Auth API endpoints (served at https://www.ayclaude.com/api/auth)
 
 ### 2. **Secure API Client** 🛡️
 - ✅ Request signing (HMAC-SHA256)
@@ -52,7 +51,7 @@
 
 **Files:**
 - `cli/src/core/secure-api-client.ts` - Rate limiter
-- `supabase/migrations/20251103000001_cli_authentication.sql` - Rate limit functions
+- `services/market-api/src/lib/rate-limit.ts` - Server-side rate limits
 
 ---
 

@@ -1,7 +1,7 @@
 import chalk from 'chalk';
-import { SecureAPIClient } from './secure-api-client.js';
+import type { APIClient } from './api-client.js';
 import { getInstalledPackages } from './registry.js';
-import type { ContentItem } from '../core/api-client.js';
+import type { ContentItem } from './api-client.js';
 
 /**
  * Package Health Score System
@@ -31,7 +31,7 @@ export interface HealthScore {
  */
 export async function calculateHealthScore(
   packageData: ContentItem,
-  apiClient: SecureAPIClient
+  apiClient: APIClient
 ): Promise<HealthScore> {
   const scores = {
     maintenance: 0,
@@ -161,7 +161,7 @@ export function displayHealthScore(score: HealthScore): void {
  * Get smart recommendations based on installed packages
  */
 export async function getSmartRecommendations(
-  apiClient: SecureAPIClient,
+  apiClient: APIClient,
   limit: number = 5
 ): Promise<ContentItem[]> {
   // Get installed packages
@@ -169,14 +169,8 @@ export async function getSmartRecommendations(
   
   if (installed.length === 0) {
     // No installed packages, return popular packages
-    const response = await apiClient.client.get('/functions/v1/search', {
-      params: {
-        q: '',
-        limit: limit,
-        sort: 'popular',
-      },
-    });
-    return response.data.items || [];
+    const result = await apiClient.search('', { limit, sort: 'popular' });
+    return result.items || [];
   }
 
   // Analyze installed packages to find patterns
@@ -188,16 +182,13 @@ export async function getSmartRecommendations(
   
   for (const type of types) {
     try {
-      const response = await apiClient.client.get('/functions/v1/search', {
-        params: {
-          type,
-          limit: Math.ceil(limit / types.length),
-          sort: 'popular',
-        },
+      const result = await apiClient.search('', {
+        type,
+        limit: Math.ceil(limit / types.length),
+        sort: 'popular',
       });
-      
-      if (response.data.items) {
-        recommendations.push(...response.data.items);
+      if (result.items) {
+        recommendations.push(...result.items);
       }
     } catch (error) {
       // Continue if one type fails

@@ -303,7 +303,7 @@ import chalk from 'chalk';
 import { SecureAPIClient } from '../core/secure-api-client.js';
 
 export async function myCommand(options: { flag?: string }) {
-  const apiUrl = process.env.SUPABASE_URL || 'https://your-project.supabase.co';
+  const apiUrl = process.env.AY_CLAUDE_API_URL || 'https://www.ayclaude.com';
   const clientId = process.env.CLAUDE_SKILLS_CLIENT_ID || 'claude-skills-cli';
   const apiClient = new SecureAPIClient(apiUrl, clientId);
 

@@ -1,21 +1,16 @@
 import chalk from 'chalk';
 import { calculateHealthScore, displayHealthScore, getSmartRecommendations } from '../core/health-score.js';
-import { SecureAPIClient } from '../core/secure-api-client.js';
+import { getAPIClient } from '../core/api-client.js';
 import { comparePackages, displayComparison } from '../core/package-comparison.js';
 import { checkForUpdates } from '../core/version-management.js';
 import { detectScope } from '../utils/paths.js';
+import { CLIError } from '../utils/errors.js';
 import inquirer from 'inquirer';
 
-/**
- * Health command - Show package health scores
- */
 export async function healthCommand(packageName: string | undefined, options: { all?: boolean } = {}) {
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-  const apiClient = new SecureAPIClient(apiUrl, clientId);
+  const apiClient = getAPIClient();
 
   if (options.all) {
-    // Show health for all installed packages
     const { getInstalledPackages } = await import('../core/registry.js');
     const installed = await getInstalledPackages();
 
@@ -24,23 +19,21 @@ export async function healthCommand(packageName: string | undefined, options: { 
       return;
     }
 
-    console.log(chalk.bold('\n📊 Package Health Scores\n'));
+    console.log(chalk.bold('\nPackage Health Scores\n'));
 
     for (const pkg of installed) {
       try {
-        const searchResponse = await apiClient.client.get('/functions/v1/search', {
-          params: { q: pkg.name, type: pkg.type, limit: 1 },
-        });
+        const searchResult = await apiClient.search(pkg.name, { type: pkg.type, limit: 1 });
 
-        if (searchResponse.data.items && searchResponse.data.items.length > 0) {
-          const packageData = searchResponse.data.items[0];
+        if (searchResult.items && searchResult.items.length > 0) {
+          const packageData = searchResult.items[0];
           const health = await calculateHealthScore(packageData, apiClient);
-          
-          const badge = health.overall >= 90 ? '🟢' : health.overall >= 75 ? '🟡' : health.overall >= 50 ? '🟠' : '🔴';
+
+          const badge = health.overall >= 90 ? '++' : health.overall >= 75 ? '+' : health.overall >= 50 ? '~' : '--';
           console.log(`${badge} ${chalk.cyan(pkg.name)}: ${health.overall}/100`);
         }
-      } catch (error) {
-        console.log(`❓ ${chalk.gray(pkg.name)}: Unable to calculate`);
+      } catch {
+        console.log(`?  ${chalk.gray(pkg.name)}: Unable to calculate`);
       }
     }
     console.log();
@@ -48,143 +41,111 @@ export async function healthCommand(packageName: string | undefined, options: { 
   }
 
   if (!packageName) {
-    console.error(chalk.red('Please specify a package name'));
-    console.log(chalk.gray('Example: ay-claude health playwright-automation-skill'));
-    process.exit(1);
+    throw new CLIError(
+      'Please specify a package name.',
+      'ERR_USAGE',
+      1,
+      'Example: ay-claude health playwright-automation-skill',
+    );
   }
 
-  // Get package info
-  const searchResponse = await apiClient.client.get('/functions/v1/search', {
-    params: { q: packageName, limit: 1 },
-  });
+  const searchResult = await apiClient.search(packageName, { limit: 1 });
 
-  if (!searchResponse.data.items || searchResponse.data.items.length === 0) {
-    console.error(chalk.red(`Package not found: ${packageName}`));
-    process.exit(1);
+  if (!searchResult.items || searchResult.items.length === 0) {
+    throw new CLIError(
+      `Package not found: ${packageName}`,
+      'ERR_NOT_FOUND',
+      1,
+      'Search for available packages: ay-claude search <query>',
+    );
   }
 
-  const packageData = searchResponse.data.items[0];
+  const packageData = searchResult.items[0];
   const health = await calculateHealthScore(packageData, apiClient);
 
-  console.log(chalk.bold(`\n📦 ${packageData.name}\n`));
+  console.log(chalk.bold(`\n${packageData.name}\n`));
   displayHealthScore(health);
 }
 
-/**
- * Compare command - Compare similar packages
- */
 export async function compareCommand(packageNames: string[]) {
   if (packageNames.length < 2) {
-    console.error(chalk.red('Please specify at least 2 packages to compare'));
-    console.log(chalk.gray('Example: ay-claude compare package1 package2 package3'));
-    process.exit(1);
+    throw new CLIError(
+      'Please specify at least 2 packages to compare.',
+      'ERR_USAGE',
+      1,
+      'Example: ay-claude compare package1 package2',
+    );
   }
 
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-  const apiClient = new SecureAPIClient(apiUrl, clientId);
-
-  try {
-    const comparison = await comparePackages(packageNames, apiClient);
-    displayComparison(comparison);
-  } catch (error) {
-    console.error(chalk.red(`Failed to compare packages: ${error instanceof Error ? error.message : String(error)}`));
-    process.exit(1);
-  }
+  const apiClient = getAPIClient();
+  const comparison = await comparePackages(packageNames, apiClient);
+  displayComparison(comparison);
 }
 
-/**
- * Recommendations command - Get smart package recommendations
- */
 export async function recommendationsCommand(options: { limit?: number }) {
-  const apiUrl = process.env.SUPABASE_URL || process.env.CLAUDE_SKILLS_API_URL || 'https://your-project.supabase.co';
-  const clientId = process.env.AY_CLAUDE_CLIENT_ID || 'ay-claude-cli';
-  const apiClient = new SecureAPIClient(apiUrl, clientId);
+  const apiClient = getAPIClient();
 
-  console.log(chalk.bold('\n🤖 Smart Recommendations\n'));
+  console.log(chalk.bold('\nSmart Recommendations\n'));
   console.log(chalk.gray('Based on your installed packages...\n'));
 
-  try {
-    const recommendations = await getSmartRecommendations(apiClient, options.limit || 5);
+  const recommendations = await getSmartRecommendations(apiClient, options.limit || 5);
 
-    if (recommendations.length === 0) {
-      console.log(chalk.yellow('No recommendations available\n'));
-      return;
-    }
-
-    for (let i = 0; i < recommendations.length; i++) {
-      const rec = recommendations[i];
-      const typeEmoji = {
-        skill: '📦',
-        agent: '🤖',
-        command: '⚡',
-        hook: '🪝',
-        plugin: '🧩',
-        mcp: '🔌',
-        settings: '⚙️',
-      }[rec.type] || '📄';
-
-      console.log(`${i + 1}. ${typeEmoji} ${chalk.cyan(rec.name)}`);
-      console.log(chalk.gray(`   ${rec.description}`));
-      console.log(chalk.gray(`   Downloads: ${rec.downloads?.toLocaleString() || 0} | Upvotes: ${rec.upvotes?.toLocaleString() || 0}`));
-      console.log();
-    }
-
-    console.log(chalk.gray('Install: ay-claude install <package-name>\n'));
-  } catch (error) {
-    console.error(chalk.red(`Failed to get recommendations: ${error instanceof Error ? error.message : String(error)}`));
+  if (recommendations.length === 0) {
+    console.log(chalk.yellow('No recommendations available\n'));
+    return;
   }
+
+  for (let i = 0; i < recommendations.length; i++) {
+    const rec = recommendations[i];
+    console.log(`${i + 1}. ${chalk.cyan(rec.name)}`);
+    console.log(chalk.gray(`   ${rec.description}`));
+    console.log(chalk.gray(`   Downloads: ${rec.downloads?.toLocaleString() || 0} | Upvotes: ${rec.upvotes?.toLocaleString() || 0}`));
+    console.log();
+  }
+
+  console.log(chalk.gray('Install: ay-claude install <package-name>\n'));
 }
 
-/**
- * Updates command - Check for package updates
- */
 export async function updatesCommand(options: { install?: boolean }) {
   const scope = detectScope();
-  
-  console.log(chalk.bold('\n🔄 Checking for Updates\n'));
 
-  try {
-    const updates = await checkForUpdates(scope);
+  console.log(chalk.bold('\nChecking for Updates\n'));
 
-    if (updates.length === 0) {
-      console.log(chalk.green('✓ All packages are up to date\n'));
-      return;
+  const updates = await checkForUpdates(scope);
+
+  if (updates.length === 0) {
+    console.log(chalk.green('All packages are up to date\n'));
+    return;
+  }
+
+  console.log(chalk.yellow(`Found ${updates.length} update(s) available:\n`));
+
+  for (const update of updates) {
+    console.log(`  ${chalk.cyan(update.package.name)}`);
+    console.log(chalk.gray(`    Current: ${update.package.currentVersion}`));
+    console.log(chalk.green(`    Latest:  ${update.latestVersion}`));
+    if (update.changelog) {
+      console.log(chalk.gray(`    Changes: ${update.changelog.substring(0, 100)}...`));
     }
+    console.log();
+  }
 
-    console.log(chalk.yellow(`Found ${updates.length} update(s) available:\n`));
+  if (options.install) {
+    const { selected } = await inquirer.prompt([{
+      type: 'checkbox',
+      name: 'selected',
+      message: 'Select packages to update:',
+      choices: updates.map((u) => ({
+        name: `${u.package.name} (${u.package.currentVersion} -> ${u.latestVersion})`,
+        value: u.package.name,
+      })),
+    }]);
 
-    for (const update of updates) {
-      console.log(`  ${chalk.cyan(update.package.name)}`);
-      console.log(chalk.gray(`    Current: ${update.package.currentVersion}`));
-      console.log(chalk.green(`    Latest:  ${update.latestVersion}`));
-      if (update.changelog) {
-        console.log(chalk.gray(`    Changes: ${update.changelog.substring(0, 100)}...`));
-      }
-      console.log();
+    if (selected.length > 0) {
+      const { updateCommand } = await import('./update.js');
+      await updateCommand(selected, { global: scope === 'global', local: scope === 'local' });
     }
-
-    if (options.install) {
-      const { selected } = await inquirer.prompt([
-        {
-          type: 'checkbox',
-          name: 'selected',
-          message: 'Select packages to update:',
-          choices: updates.map((u) => ({
-            name: `${u.package.name} (${u.package.currentVersion} → ${u.latestVersion})`,
-            value: u.package.name,
-          })),
-        },
-      ]);
-
-      if (selected.length > 0) {
-        const { updateCommand } = await import('./update.js');
-        await updateCommand(selected, { global: scope === 'global', local: scope === 'local' });
-      }
-    } else {
-      console.log(chalk.gray('Run "ay-claude updates --install" to update packages\n'));
-    }
-  } catch (error) {
-    console.error(chalk.red(`Failed to check updates: ${error instanceof Error ? error.message : String(error)}`));
+  } else {
+    console.log(chalk.gray('Run "ay-claude updates --install" to update packages\n'));
   }
 }
