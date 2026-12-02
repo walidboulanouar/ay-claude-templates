@@ -7,7 +7,10 @@ interface Match {
   url: string;
   downloads?: number | null;
   installs?: number | null;
-  audit?: string;
+  audit?: 'audited' | 'not audited' | 'unknown';
+  installable?: boolean;
+  /** Reference for `ayclaude add`, set only for installable results. */
+  add?: string;
 }
 function metric(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -30,8 +33,10 @@ async function lookup(source: Catalog, query: string, limit: number) {
     if (!item || typeof item.name !== 'string') throw Error('Invalid skill entry');
     if (source === 'ay') {
       if (typeof item.slug !== 'string' || !item.slug) throw Error('Missing skill slug');
+      const audit = item.audit_status === 'audited' ? 'audited' : item.audit_status === 'not_audited' ? 'not audited' : 'unknown';
+      const installable = item.installable === true && audit === 'audited';
       return { name: item.name, url: 'https://www.ayclaude.com/skills/' + encodeURIComponent(item.slug),
-        downloads: metric(item.downloads), audit: ['pending','passed','warnings','failed'].includes(item.audit_status) ? item.audit_status : 'unknown' };
+        downloads: metric(item.downloads), audit, installable, ...(installable && /^[\w.-]+(\/[\w.-]+)*$/.test(item.slug) && { add: item.slug }) };
     }
     if (typeof item.id !== 'string' || !item.id.split('/').every((part: string) => /^[\w.-]+$/.test(part) && part !== '.' && part !== '..')) throw Error('Invalid skill ID');
     return { name: item.name, url: 'https://skills.sh/' + item.id, installs: metric(item.installs) };
@@ -56,8 +61,9 @@ export async function discoverCommand(query: string, options: {source: string; l
     else if (!catalog.items.length) console.log('  No matches');
     for (const item of catalog.items) {
       const name = item.name.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
-      const activity = catalog.source === 'ay' ? (item.downloads ?? 'unknown') + ' downloads · audit ' + item.audit : (item.installs ?? 'unknown') + ' installs';
+      const activity = catalog.source === 'ay' ? (item.downloads ?? 'unknown') + ' downloads · ' + (item.audit === 'unknown' ? 'audit unknown' : item.audit) : (item.installs ?? 'unknown') + ' installs';
       console.log('  %s · %s\n    %s', name, activity, item.url);
+      if (item.add) console.log('    ayclaude add %s', item.add);
     }
   }
   if (catalogs.every(c => c.error)) process.exitCode = 1;

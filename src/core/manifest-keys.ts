@@ -21,7 +21,13 @@ export interface TrustedKey {
 }
 
 export const EMBEDDED_MANIFEST_KEYS: TrustedKey[] = [
-  // Paste the output of manifest-keygen here before this CLI is released.
+  {
+    // Production key made on the server on 2026-12-02. The private half is root-only on that server.
+    id: 'a623b5c6ac31eff6',
+    publicKey: `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAL9eZtG5cksU3LdmLzIFNIEzqwu4wqWpm9VWgMBjQF6M=
+-----END PUBLIC KEY-----`,
+  },
 ];
 
 function parseKeyFile(text: string): TrustedKey[] {
